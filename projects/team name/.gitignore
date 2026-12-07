@@ -1,0 +1,10 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Data: raw API pages, processed tables and the pseudonymization salt stay local
+/data/
+
+# Triage queue lists issue titles (raw text): regenerate locally, do not publish
+/reports/*/triage_queue_last_week.csv
