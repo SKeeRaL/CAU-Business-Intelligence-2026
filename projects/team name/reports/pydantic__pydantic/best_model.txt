@@ -1,0 +1,2 @@
+logreg | text+author (validation AUC 0.603)
+queue week: 2026-11-23/2026-11-29
