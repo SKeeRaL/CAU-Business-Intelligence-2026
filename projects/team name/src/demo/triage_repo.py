@@ -15,7 +15,7 @@ Usage:
     python -m src.demo.triage_repo --repo psf/black --days 30 --refresh
 Needs a GitHub token for the collection (GITHUB_TOKEN or `gh auth login`).
 Pick a repository of a few thousand issues for a live demo: pandas-size
-repositories take an hour to collect. Already collected repositories are
+repositories take about 8 minutes to collect. Already collected repositories are
 reused; --refresh collects the new issues again.
 """
 from __future__ import annotations
