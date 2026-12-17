@@ -21,10 +21,16 @@ that the author-history and graph features may use.
 
 Usernames are replaced by salted hashes. The salt is random and kept in
 data/.salt (not to be shared), so the pseudonyms cannot be reversed by
-hashing a list of known usernames.
+hashing a list of known usernames. The same salt is used for every
+repository, so a developer active in two repositories gets the same pseudonym
+in both.
+
+Every row carries a `repo` column (owner/name), used once the repositories
+are combined.
 
 Usage:
     python -m src.data.build_dataset --repo pydantic/pydantic
+    python -m src.data.build_dataset --all
 """
 from __future__ import annotations
 
@@ -35,7 +41,8 @@ import secrets
 
 import pandas as pd
 
-from src.config import DATA_DIR, DECISION_HOURS, DEFAULT_REPO, PROCESSED_DIR, RAW_DIR, TARGET_DAYS, repo_slug
+from src.config import (DATA_DIR, DECISION_HOURS, DEFAULT_REPO, PROCESSED_DIR, RAW_DIR, REPOS, TARGET_DAYS,
+                        check_repo_name, repo_slug)
 
 NOT_RESOLVED_REASONS = {"NOT_PLANNED", "DUPLICATE"}
 EVENT_TYPES = {
@@ -77,10 +84,15 @@ def state_at(created: pd.Timestamp, cutoff: pd.Timestamp, events: list[dict]) ->
 
 
 def build(repo: str) -> None:
-    raw_dir = RAW_DIR / repo_slug(repo)
-    state = json.loads((raw_dir / "_state.json").read_text())
+    raw_dir = RAW_DIR / repo_slug(check_repo_name(repo))
+    state_file = raw_dir / "_state.json"
+    if not state_file.exists():
+        raise SystemExit(f"No data collected for {repo} yet: run "
+                         f"`python -m src.collect.github_issues --repo {repo}` first.")
+    state = json.loads(state_file.read_text())
     if not state.get("done"):
-        raise SystemExit(f"Collection of {repo} is not finished; run src.collect.github_issues first.")
+        raise SystemExit(f"Collection of {repo} is not finished ({state['page']} pages so far): run "
+                         f"`python -m src.collect.github_issues --repo {repo}` again, it resumes where it stopped.")
     collected_at = pd.Timestamp(state["collected_at"])
     pseudo = make_pseudonymizer(load_salt())
 
@@ -99,6 +111,7 @@ def build(repo: str) -> None:
                 login = (who or {}).get("login")
                 body = item.get("body") or ""
                 events.append({
+                    "repo": repo,
                     "issue": number,
                     "type": kind,
                     "ts": pd.Timestamp(item["createdAt"]),
@@ -114,7 +127,7 @@ def build(repo: str) -> None:
             # close event, fall back to the issue's own close date and reason.
             truncated = node["timelineItems"]["totalCount"] > len(node["timelineItems"]["nodes"])
             if truncated and node["closedAt"] and not any(e["type"] == "closed" for e in events):
-                events.append({"issue": number, "type": "closed", "ts": pd.Timestamp(node["closedAt"]),
+                events.append({"repo": repo, "issue": number, "type": "closed", "ts": pd.Timestamp(node["closedAt"]),
                                "actor": "unknown", "actor_is_bot": False, "label": None,
                                "state_reason": node["stateReason"], "body_len": None})
 
@@ -125,6 +138,7 @@ def build(repo: str) -> None:
             first_close = next((e["ts"] for e in events if e["type"] == "closed"), None)
 
             issue_rows.append({
+                "repo": repo,
                 "issue": number,
                 "title": node["title"],
                 "body": node["body"] or "",
@@ -164,8 +178,13 @@ def build(repo: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--repo", default=DEFAULT_REPO)
-    build(parser.parse_args().repo)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--repo", help="one repository, owner/name")
+    group.add_argument("--repos", nargs="+", help="several repositories")
+    group.add_argument("--all", action="store_true", help="every repository of config.REPOS")
+    args = parser.parse_args()
+    for repo in REPOS if args.all else args.repos or [args.repo or DEFAULT_REPO]:
+        build(repo)
 
 
 if __name__ == "__main__":
