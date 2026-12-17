@@ -12,7 +12,12 @@ the cursor is saved, so the script can be stopped and restarted.
 
 Usage:
     python -m src.collect.github_issues --repo pydantic/pydantic
+    python -m src.collect.github_issues --all          # every repository of config.REPOS
 Token: GITHUB_TOKEN environment variable, otherwise `gh auth token`.
+
+Large repositories (pandas, scikit-learn) need several hundred pages. The
+GraphQL API allows 5,000 points per hour: when the budget runs low the script
+sleeps until it is reset, then goes on.
 """
 from __future__ import annotations
 
@@ -25,7 +30,7 @@ from datetime import datetime, timezone
 
 import requests
 
-from src.config import DEFAULT_REPO, RAW_DIR, repo_slug
+from src.config import DEFAULT_REPO, RAW_DIR, REPOS, check_repo_name, repo_slug
 
 GRAPHQL_URL = "https://api.github.com/graphql"
 PAGE_SIZE = 50
@@ -65,28 +70,53 @@ query($owner: String!, $name: String!, $cursor: String, $pageSize: Int!) {
 """
 
 
+class RepoNotFound(Exception):
+    """The repository does not exist or the token cannot see it."""
+
+
 def get_token() -> str:
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         return token
     try:
-        return subprocess.run(
+        token = subprocess.run(
             ["gh", "auth", "token"], check=True, capture_output=True, text=True
         ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, subprocess.CalledProcessError):
+        token = ""
+    if not token:
         raise SystemExit(
-            "No GitHub token: set GITHUB_TOKEN or log in with `gh auth login`."
-        ) from exc
+            "No GitHub token found. Collection needs one:\n"
+            "  export GITHUB_TOKEN=<your token>   (github.com > Settings > Developer settings > Tokens)\n"
+            "  or log in once with `gh auth login`."
+        )
+    return token
 
 
-def run_query(session: requests.Session, variables: dict, retries: int = 5) -> dict:
+def run_query(session: requests.Session, variables: dict, retries: int = 6) -> dict:
     for attempt in range(retries):
-        resp = session.post(GRAPHQL_URL, json={"query": QUERY, "variables": variables}, timeout=120)
+        try:
+            resp = session.post(GRAPHQL_URL, json={"query": QUERY, "variables": variables}, timeout=120)
+        except requests.RequestException as exc:
+            print(f"  network error: {exc}")
+            time.sleep(2 ** attempt)
+            continue
+        if resp.status_code == 401:
+            raise SystemExit("GitHub refused the token (HTTP 401): it is wrong or expired. Make a new one.")
         if resp.status_code == 200:
             payload = resp.json()
-            if "errors" not in payload:
+            errors = payload.get("errors") or []
+            if any(err.get("type") == "NOT_FOUND" for err in errors):
+                raise RepoNotFound(f"{variables['owner']}/{variables['name']}")
+            if not errors:
                 return payload["data"]
-            print(f"  GraphQL errors: {payload['errors']}")
+            print(f"  GraphQL errors: {errors}")
+        elif resp.status_code in (403, 429):
+            # Secondary rate limit: GitHub asks to slow down for a while.
+            wait = int(resp.headers.get("Retry-After", 60))
+            print(f"  GitHub asks to slow down (HTTP {resp.status_code}), sleeping {wait}s")
+            time.sleep(wait)
+            continue
         else:
             print(f"  HTTP {resp.status_code}: {resp.text[:200]}")
         # Large pages sometimes time out (502): retry with a smaller page.
@@ -105,7 +135,7 @@ def wait_for_rate_limit(rate: dict) -> None:
 
 
 def collect(repo: str) -> None:
-    owner, name = repo.split("/")
+    owner, name = check_repo_name(repo).split("/")
     out_dir = RAW_DIR / repo_slug(repo)
     out_dir.mkdir(parents=True, exist_ok=True)
     state_file = out_dir / "_state.json"
@@ -121,7 +151,13 @@ def collect(repo: str) -> None:
     session.headers["Authorization"] = f"bearer {get_token()}"
 
     while True:
-        data = run_query(session, {"owner": owner, "name": name, "cursor": state["cursor"], "pageSize": PAGE_SIZE})
+        try:
+            data = run_query(session, {"owner": owner, "name": name, "cursor": state["cursor"], "pageSize": PAGE_SIZE})
+        except RepoNotFound:
+            raise SystemExit(f"Repository {repo} not found on GitHub (or the token cannot see it). "
+                             "Check the owner/name spelling.") from None
+        if data["repository"] is None:
+            raise SystemExit(f"Repository {repo} not found on GitHub. Check the owner/name spelling.")
         issues = data["repository"]["issues"]
         state["page"] += 1
         (out_dir / f"page_{state['page']:04d}.json").write_text(json.dumps(issues["nodes"]))
@@ -138,10 +174,21 @@ def collect(repo: str) -> None:
     print(f"{repo}: done, {state['page']} pages in {out_dir}")
 
 
+def collect_many(repos: list[str]) -> None:
+    """Collect several repositories one after the other (each one is resumable)."""
+    for i, repo in enumerate(repos, 1):
+        print(f"[{i}/{len(repos)}] {repo}")
+        collect(repo)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--repo", default=DEFAULT_REPO, help="owner/name")
-    collect(parser.parse_args().repo)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--repo", help="one repository, owner/name")
+    group.add_argument("--repos", nargs="+", help="several repositories")
+    group.add_argument("--all", action="store_true", help="every repository of config.REPOS")
+    args = parser.parse_args()
+    collect_many(REPOS if args.all else args.repos or [args.repo or DEFAULT_REPO])
 
 
 if __name__ == "__main__":
