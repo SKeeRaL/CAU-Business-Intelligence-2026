@@ -11,31 +11,85 @@ the right issues first.
 
 - **BI decision:** which newly created issues a maintainer should triage first this week.
 - **Decision time:** created_at + 24 h. **Target:** resolved (closed as completed) within 7 days.
+- **Data:** 6 Python repositories, 60,521 issues (pull requests excluded), 2010 to December 2026.
 - **Features:** text and first-24-h activity, author history, typed developer-issue-label-repo graph.
 - **Models:** logistic regression, random forest, against the rule baseline "bug label = fast".
-- **Evaluation:** chronological split, AUC, F1, share of fast issues in the top 10 % of the queue.
+  ONE model is trained on all repositories; every repository gets the same total weight.
+- **Evaluation:** chronological split (same dates for every repository), AUC, F1, share of fast
+  issues in the top 10 % of each repository's queue, and a leave-one-repo-out test.
 
-Current state: working end-to-end pipeline on one repository (`pydantic/pydantic`).
+## Results
+
+| Repository | Issues | Rows used by the model | Resolved within 7 days |
+|---|---:|---:|---:|
+| pandas-dev/pandas | 28,802 | 21,540 | 20.4 % |
+| scikit-learn/scikit-learn | 12,445 | 9,394 | 21.6 % |
+| python-poetry/poetry | 6,416 | 4,463 | 14.8 % |
+| pydantic/pydantic | 5,867 | 3,930 | 24.4 % |
+| psf/requests | 4,207 | 1,932 | 25.5 % |
+| pallets/flask | 2,784 | 1,223 | 19.4 % |
+| **Total** | **60,521** | **42,482** | |
+
+Split: train up to 2022-02, validation 2022-02 to 2023-11, test 2023-12 to 2026-12
+(6,373 test issues, 21 % resolved within 7 days).
+
+Test set, all repositories (queue metrics computed in each repository, then averaged):
+
+| Model | Features | AUC | F1 | Top-10 % share | Weekly top-5 |
+|---|---|---:|---:|---:|---:|
+| Baseline | bug label | 0.513 | 0.351 | 0.239 | 0.216 |
+| Logistic regression | text | 0.568 | 0.359 | 0.262 | 0.226 |
+| Logistic regression | text + author | 0.624 | 0.389 | 0.273 | 0.242 |
+| Logistic regression | text + author + graph | **0.631** | 0.376 | **0.294** | **0.247** |
+| Random forest | text + author + graph | 0.628 | 0.385 | 0.248 | 0.244 |
+
+- The signal is modest but consistent: each feature group adds to the previous one, and the
+  graph group gives the best AUC and the best top of the queue.
+- Repository by repository, the full model beats the baseline on the four large repositories
+  (AUC 0.60 to 0.68). requests and flask have only 141 and 61 test issues: their scores are noise.
+- **Cross-repo (leave one repository out):** trained without a repository, the model keeps most
+  of its value on it (mean AUC 0.574 vs. 0.582 for logistic regression; 0.570 vs. 0.606 for the
+  random forest). It transfers to a project it has never seen, with a small loss.
+- Strongest features: the past fast-resolution rate of the issue's labels, of the repository and
+  of the author, and the maintainers' load.
+
+Full tables: `reports/_all/metrics.md`, `cross_repo.md`, `repos_overview.md`;
+figures: `reports/_all/roc_test.png`, `roc_by_repo.png`, `reports/<repo>/eda.png`.
 
 ## Code and reproducibility
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-# needs a GitHub token: GITHUB_TOKEN=... or `gh auth login`
-.venv/bin/python -m src.run_pipeline --repo pydantic/pydantic
+# needs a GitHub token for the collection: GITHUB_TOKEN=... or `gh auth login`
+.venv/bin/python -m src.run_pipeline --all --checks
 ```
 
-Steps (each can be run alone with `python -m <module> --repo owner/name`):
+Collecting the 6 repositories takes about 1.5 h (pandas alone about 1 h); the collection is
+resumable, so the same command can be run again after an interruption. Once collected, add
+`--skip-collect` to rerun the rest in a few minutes. `--repo owner/name` runs one repository
+alone, `--repos a/b c/d` any list of public repositories. All versions are pinned in
+`requirements.txt` and every random step uses `RANDOM_STATE` from `src/config.py`.
 
 | Step | Module | Output |
 |---|---|---|
 | 1. Collect issues + timelines (GraphQL, resumable) | `src.collect.github_issues` | `data/raw/<repo>/` |
 | 2. Tables, target, exclusions, pseudonyms | `src.data.build_dataset` | `data/processed/<repo>/issues.parquet`, `events.parquet` |
-| 3. Leakage-free features at decision time | `src.features.build_features` | `data/processed/<repo>/features.parquet` |
-| 4. Exploratory analysis | `src.eval.eda` | `reports/<repo>/eda.png`, `eda_summary.md` |
-| 5. Train + evaluate + triage queue | `src.models.train_eval` | `reports/<repo>/metrics.md`, `roc_test.png`, `triage_queue_last_week.csv` |
+| 3. Leakage-free features at decision time, then combined | `src.features.build_features` | `data/processed/<repo>/features.parquet`, `data/processed/_all/` |
+| 4. Exploratory analysis | `src.eval.eda` | `reports/<repo>/eda.png`, `reports/_all/repos_overview.md` |
+| 5. Train + evaluate + triage queues | `src.models.train_eval` | `reports/_all/metrics.md`, `roc_test.png`, `roc_by_repo.png` |
+| 6. Leave-one-repo-out test | `src.eval.cross_repo` | `reports/_all/cross_repo.md` |
+| 7. Sanity checks (pseudonyms, split, no leakage) | `src.eval.sanity_checks` | printed; fails loudly |
 
-Live demo (after the pipeline has run): `.venv/bin/python -m src.demo.show_queue --top 10`
+Each step can be run alone with `python -m <module> --repo owner/name` or `--all`.
+
+### Live demo
+
+```bash
+# queue of the last full week of the test set, for one of the 6 repositories
+.venv/bin/python -m src.demo.show_queue --repo pandas-dev/pandas --top 10
+# queue of ANY public repository, today, with the model trained on the 6 repositories
+.venv/bin/python -m src.demo.triage_repo --repo fastapi/fastapi --top 10
+```
 
 ### Who owns which part
 
@@ -43,16 +97,21 @@ Live demo (after the pipeline has run): `.venv/bin/python -m src.demo.show_queue
 |---|---|---|
 | Erwan Itier | Team leader, integration | `README.md`, `requirements.txt`, `.gitignore`, `src/config.py`, `src/run_pipeline.py` |
 | Aymeric Jouannet-Mimy | Data lead | `src/collect/` (GitHub API collection), `src/data/` (tables, target, pseudonyms) |
-| Marin Lamy | Method lead | `src/features/` (leakage-free features), `src/models/` (training, ablation) |
-| Noah Ney | Evaluation lead | `src/eval/metrics.py` (split, baseline, metrics), `src/eval/eda.py` (exploratory analysis) |
-| Clément Talneau | Demo lead | `src/demo/` (ROC figure, triage queue, terminal demo), `docs/progress_week15.md`, `reports/` |
+| Marin Lamy | Method lead | `src/features/` (leakage-free features), `src/models/` (training, ablation, final model) |
+| Noah Ney | Evaluation lead | `src/eval/` (split, baseline, metrics, EDA, cross-repo test, sanity checks) |
+| Clément Talneau | Demo lead | `src/demo/` (ROC figures, triage queues, live demos), `docs/`, `reports/` |
 
 ### Leakage rules
 
 1. Every feature only uses events with timestamp <= created_at + 24 h.
 2. Labels are rebuilt from label events at 24 h, never taken from the issue's current labels.
-3. Author and label "past fast rate" only use past issues whose 7-day outcome was already known at decision time.
-4. Chronological split with a 7-day embargo between train, validation and test.
+3. Author, label and repository "past fast rate" only use past issues whose 7-day outcome was
+   already known at decision time.
+4. Chronological split with a 7-day embargo between train, validation and test, with the same
+   cut dates for every repository.
+5. Features are computed repository by repository: nothing leaks from one repository to another.
+6. `src.eval.sanity_checks` rebuilds the features of sampled issues from the data as it was at
+   their decision time and checks they are identical.
 
 ### Dataset choices
 
@@ -61,13 +120,20 @@ Live demo (after the pipeline has run): `.venv/bin/python -m src.demo.show_queue
   (issues closed before 2022 have no reason and count as resolved).
 - Excluded from the model: issues closed before the 24 h decision time (no triage needed)
   and issues too recent to know their 7-day outcome.
-- Usernames are replaced by salted hashes; `data/` is not committed.
+- Usernames are replaced by salted hashes (same salt for every repository); `data/` is not committed.
+
+### Limits
+
+- "Closed" does not always mean "resolved": the close reason only exists since 2022.
+- Titles and bodies are their current version, possibly edited after the first 24 hours.
+- pandas is half of the rows; repositories are weighted equally in training, but the global
+  AUC still mostly reflects the large repositories.
 
 ## Deliverables
 
 - Proposal
-- Source code / notebooks
-- Presentation
+- Source code
+- Presentation and live demo
 - Final report
 
 ## Data and licensing
