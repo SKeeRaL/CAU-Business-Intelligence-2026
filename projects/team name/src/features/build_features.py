@@ -13,6 +13,15 @@ GRAPH   the typed developer-issue-label-repo graph built from events before t:
         author degree (people they interacted with), author is a triager
         (has labelled other people's issues), past fast rate of the issue's labels, degree of
         the first commenters, a triager answered, repo load.
+        Repo node: the repo's own past fast rate, its recent volume (issues in the
+        last 30 days) and the maintainers' load (open issues per active triager).
+
+Multi-repo: features are always computed repo by repo, so nothing leaks from
+one repository to another. Absolute levels differ a lot between repositories
+(pandas has thousands of open issues, flask a few dozen), so the author and
+label rates also exist relative to the repo's own past rate
+(`*_vs_repo`): otherwise one model on all repos would mostly learn "which repo".
+`combine` then stacks the per-repo tables into data/processed/_all/.
 
 Two leakage traps handled here:
 - Labels: we use the labels present at t, rebuilt from the label events, not
@@ -26,17 +35,18 @@ edited them after t.
 
 Usage:
     python -m src.features.build_features --repo pydantic/pydantic
+    python -m src.features.build_features --all      # every repo, then combine
 """
 from __future__ import annotations
 
 import argparse
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 
 import numpy as np
 import pandas as pd
 
-from src.config import DEFAULT_REPO, PROCESSED_DIR, TARGET_DAYS, repo_slug
+from src.config import ALL_SLUG, DEFAULT_REPO, PROCESSED_DIR, REPOS, TARGET_DAYS, check_repo_name, repo_slug
 
 TEXT_FEATURES = [
     "title_len", "body_len", "n_code_blocks", "n_links", "has_traceback", "has_version", "title_question",
@@ -50,6 +60,8 @@ AUTHOR_FEATURES = [
 GRAPH_FEATURES = [
     "author_degree", "author_is_triager", "label_past_fast_rate", "commenters_mean_degree",
     "triager_commented_24h", "repo_open_issues",
+    "repo_past_fast_rate", "author_rate_vs_repo", "label_rate_vs_repo",
+    "repo_issues_30d", "repo_open_per_triager",
 ]
 FEATURE_GROUPS = {"text": TEXT_FEATURES, "author": AUTHOR_FEATURES, "graph": GRAPH_FEATURES}
 
@@ -61,6 +73,8 @@ LABEL_KEYWORDS = {
     "label_pending": "pending|unconfirmed|triage|needs",
 }
 SMOOTHING = 2.0  # prior weight for rates computed from few past issues
+RECENT_DAYS = 30         # window for the repo's recent issue volume
+ACTIVE_TRIAGER_DAYS = 90  # a triager counts as active if they labelled an issue in this window
 
 
 def text_features(issues: pd.DataFrame) -> pd.DataFrame:
@@ -140,19 +154,28 @@ def history_and_graph(issues: pd.DataFrame, events: pd.DataFrame, labels24: dict
     neighbors = defaultdict(set)         # developer -> developers met on the same issue
     participants = defaultdict(set)      # issue -> developers
     triagers = set()                     # developers who applied labels
+    triager_last = {}                    # triager -> time of their last label on someone else's issue
     is_open = {}                         # issue -> open or not
+    n_open = 0                           # running count of open issues
+    recent = deque()                     # creation times of the last RECENT_DAYS
     rows = {}
 
     def rate(stats):
         prior = global_known[1] / global_known[0] if global_known[0] else 0.5
         return (stats[1] + SMOOTHING * prior) / (stats[0] + SMOOTHING)
 
+    def set_open(issue, value):
+        nonlocal n_open
+        n_open += int(value) - int(is_open.get(issue, False))
+        is_open[issue] = value
+
     for ts, _, kind, issue, actor in timeline:
         if kind == "create":
             author = author_of[issue]
             n_issues[author] += 1
             participants[issue].add(author)
-            is_open[issue] = True
+            set_open(issue, True)
+            recent.append(ts)
         elif kind == "comment" and actor:
             for p in participants[issue]:
                 if p != actor:
@@ -165,10 +188,11 @@ def history_and_graph(issues: pd.DataFrame, events: pd.DataFrame, labels24: dict
             # Issue templates label the issue in the author's name: only
             # labelling someone else's issue makes a developer a triager.
             triagers.add(actor)
+            triager_last[actor] = ts
         elif kind == "closed":
-            is_open[issue] = False
+            set_open(issue, False)
         elif kind == "reopened":
-            is_open[issue] = True
+            set_open(issue, True)
         elif kind == "outcome" and not censored[issue]:
             fast = target[issue]
             for stats in [known[author_of[issue]], global_known, *[label_known[lab] for lab in labels24.get(issue, ())]]:
@@ -178,26 +202,35 @@ def history_and_graph(issues: pd.DataFrame, events: pd.DataFrame, labels24: dict
             author = author_of[issue]
             labels = labels24.get(issue, set())
             commenters = early_commenters.get(issue, set()) - {author}
+            while recent and recent[0] < ts - pd.Timedelta(days=RECENT_DAYS):
+                recent.popleft()
+            active_since = ts - pd.Timedelta(days=ACTIVE_TRIAGER_DAYS)
+            active_triagers = sum(1 for last in triager_last.values() if last >= active_since)
+            repo_rate = rate(global_known)
+            author_rate = rate(known[author])
+            label_rate = np.mean([rate(label_known[lab]) for lab in labels]) if labels else rate([0, 0])
             rows[issue] = {
                 "author_prior_issues": n_issues[author] - 1,
                 "author_prior_known": known[author][0],
-                "author_prior_fast_rate": rate(known[author]),
+                "author_prior_fast_rate": author_rate,
                 "author_prior_comments": n_comments[author],
                 "author_degree": len(neighbors[author]),
                 "author_is_triager": int(author in triagers),
-                "label_past_fast_rate": np.mean([rate(label_known[lab]) for lab in labels]) if labels else rate([0, 0]),
+                "label_past_fast_rate": label_rate,
                 "commenters_mean_degree": np.mean([len(neighbors[c]) for c in commenters]) if commenters else 0.0,
                 "triager_commented_24h": int(bool(commenters & triagers)),
-                "repo_open_issues": sum(is_open.values()),
+                "repo_open_issues": n_open,
+                "repo_past_fast_rate": repo_rate,
+                "author_rate_vs_repo": author_rate - repo_rate,
+                "label_rate_vs_repo": label_rate - repo_rate,
+                "repo_issues_30d": len(recent),
+                "repo_open_per_triager": n_open / max(1, active_triagers),
             }
     return pd.DataFrame.from_dict(rows, orient="index").reindex(issues["issue"]).set_axis(issues.index)
 
 
-def build(repo: str) -> pd.DataFrame:
-    folder = PROCESSED_DIR / repo_slug(repo)
-    issues = pd.read_parquet(folder / "issues.parquet")
-    events = pd.read_parquet(folder / "events.parquet")
-
+def compute(issues: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
+    """Feature table for one repository, from its issues and events tables."""
     labels24 = labels_at_decision(issues, events)
     label_flags = pd.DataFrame(index=issues.index)
     label_sets = issues["issue"].map(lambda i: labels24.get(i, set()))
@@ -207,7 +240,7 @@ def build(repo: str) -> pd.DataFrame:
         label_flags[col] = label_sets.map(lambda s: int(any(rx.search(lab) for lab in s)))
 
     feats = pd.concat([
-        issues[["issue", "created_at", "decision_time", "resolved_within_7d", "in_model", "censored"]],
+        issues[["repo", "issue", "created_at", "decision_time", "resolved_within_7d", "in_model", "censored"]],
         text_features(issues),
         early_activity(issues, events),
         label_flags,
@@ -216,7 +249,14 @@ def build(repo: str) -> pd.DataFrame:
     ], axis=1)
     feats["labels_24h"] = label_sets.map(lambda s: ", ".join(sorted(s)))
     feats["title"] = issues["title"]
+    return feats
 
+
+def build(repo: str) -> pd.DataFrame:
+    folder = PROCESSED_DIR / repo_slug(check_repo_name(repo))
+    if not (folder / "issues.parquet").exists():
+        raise SystemExit(f"No dataset for {repo}: run `python -m src.data.build_dataset --repo {repo}` first.")
+    feats = compute(pd.read_parquet(folder / "issues.parquet"), pd.read_parquet(folder / "events.parquet"))
     feats.to_parquet(folder / "features.parquet", index=False)
     model_rows = feats[feats["in_model"]]
     print(f"{repo}: features for {len(feats)} issues ({len(model_rows)} model rows), "
@@ -224,10 +264,37 @@ def build(repo: str) -> pd.DataFrame:
     return feats
 
 
+def combine(repos: list[str]) -> pd.DataFrame:
+    """Stack the per-repo feature tables into data/processed/_all/features.parquet."""
+    missing = [r for r in repos if not (PROCESSED_DIR / repo_slug(r) / "features.parquet").exists()]
+    if missing:
+        raise SystemExit(f"No features yet for {', '.join(missing)}: run "
+                         "`python -m src.features.build_features --repo <owner/name>` for each first.")
+    feats = pd.concat([pd.read_parquet(PROCESSED_DIR / repo_slug(r) / "features.parquet") for r in repos],
+                      ignore_index=True).sort_values(["created_at", "repo"]).reset_index(drop=True)
+    out_dir = PROCESSED_DIR / ALL_SLUG
+    out_dir.mkdir(parents=True, exist_ok=True)
+    feats.to_parquet(out_dir / "features.parquet", index=False)
+    model_rows = feats[feats["in_model"]]
+    print(f"combined {len(repos)} repos: {len(feats)} issues, {len(model_rows)} model rows")
+    print(model_rows.groupby("repo")["resolved_within_7d"].agg(rows="size", fast_rate="mean").round(3).to_string())
+    return feats
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--repo", default=DEFAULT_REPO)
-    build(parser.parse_args().repo)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--repo", help="one repository, owner/name")
+    group.add_argument("--repos", nargs="+", help="several repositories (built, then combined)")
+    group.add_argument("--all", action="store_true", help="every repository of config.REPOS, then combined")
+    parser.add_argument("--combine-only", action="store_true", help="only stack the existing per-repo tables")
+    args = parser.parse_args()
+    repos = REPOS if args.all else args.repos or [args.repo or DEFAULT_REPO]
+    if not args.combine_only:
+        for repo in repos:
+            build(repo)
+    if len(repos) > 1:
+        combine(repos)
 
 
 if __name__ == "__main__":
