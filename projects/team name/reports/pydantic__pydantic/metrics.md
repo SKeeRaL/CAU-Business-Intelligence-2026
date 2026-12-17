@@ -1,38 +1,38 @@
 # Results: pydantic/pydantic
 
-Test base rate (share resolved within 7 days): 0.180
+Test base rate (share resolved within 7 days): 0.178
 
 | model               | features          |   auc |    f1 |   top10pct_share |   weekly_top5_precision |   valid_auc |
 |:--------------------|:------------------|------:|------:|-----------------:|------------------------:|------------:|
-| baseline: bug label | -                 | 0.550 | 0.305 |            0.203 |                   0.187 |       0.545 |
-| logreg              | text              | 0.551 | 0.323 |            0.203 |                   0.187 |       0.599 |
-| logreg              | text+author       | 0.556 | 0.323 |            0.203 |                   0.184 |       0.603 |
-| logreg              | text+author+graph | 0.585 | 0.324 |            0.220 |                   0.203 |       0.594 |
-| random_forest       | text              | 0.558 | 0.315 |            0.237 |                   0.187 |       0.567 |
-| random_forest       | text+author       | 0.542 | 0.315 |            0.271 |                   0.181 |       0.597 |
-| random_forest       | text+author+graph | 0.556 | 0.309 |            0.153 |                   0.197 |       0.577 |
+| baseline: bug label | -                 | 0.556 | 0.302 |            0.186 |                   0.190 |       0.544 |
+| logreg              | text              | 0.557 | 0.323 |            0.203 |                   0.190 |       0.600 |
+| logreg              | text+author       | 0.563 | 0.327 |            0.203 |                   0.190 |       0.605 |
+| logreg              | text+author+graph | 0.635 | 0.327 |            0.288 |                   0.206 |       0.595 |
+| random_forest       | text              | 0.560 | 0.301 |            0.254 |                   0.187 |       0.571 |
+| random_forest       | text+author       | 0.548 | 0.320 |            0.237 |                   0.187 |       0.595 |
+| random_forest       | text+author+graph | 0.580 | 0.328 |            0.203 |                   0.200 |       0.565 |
 
 ## Split
 
 ```json
 {
   "train": {
-    "rows": 2719,
+    "rows": 2736,
     "from": "2017-05-10",
-    "to": "2024-04-12",
-    "fast_rate": 0.246
+    "to": "2024-04-16",
+    "fast_rate": 0.247
   },
   "valid": {
     "rows": 577,
-    "from": "2024-04-19",
-    "to": "2025-01-15",
+    "from": "2024-04-23",
+    "to": "2025-01-17",
     "fast_rate": 0.291
   },
   "test": {
-    "rows": 589,
-    "from": "2025-01-23",
-    "to": "2026-11-28",
-    "fast_rate": 0.18
+    "rows": 590,
+    "from": "2025-01-24",
+    "to": "2026-12-07",
+    "fast_rate": 0.178
   }
 }
 ```

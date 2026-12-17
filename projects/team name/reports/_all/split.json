@@ -1,0 +1,44 @@
+{
+  "train": {
+    "rows": 29662,
+    "from": "2010-04-13",
+    "to": "2022-02-04",
+    "fast_rate": 0.205,
+    "rows_by_repo": {
+      "pallets/flask": 1068,
+      "pandas-dev/pandas": 16044,
+      "psf/requests": 1685,
+      "pydantic/pydantic": 1205,
+      "python-poetry/poetry": 2842,
+      "scikit-learn/scikit-learn": 6818
+    }
+  },
+  "valid": {
+    "rows": 6309,
+    "from": "2022-02-11",
+    "to": "2023-11-30",
+    "fast_rate": 0.206,
+    "rows_by_repo": {
+      "pallets/flask": 94,
+      "pandas-dev/pandas": 2883,
+      "psf/requests": 104,
+      "pydantic/pydantic": 1185,
+      "python-poetry/poetry": 986,
+      "scikit-learn/scikit-learn": 1057
+    }
+  },
+  "test": {
+    "rows": 6373,
+    "from": "2023-12-07",
+    "to": "2026-12-09",
+    "fast_rate": 0.213,
+    "rows_by_repo": {
+      "pallets/flask": 61,
+      "pandas-dev/pandas": 2550,
+      "psf/requests": 141,
+      "pydantic/pydantic": 1513,
+      "python-poetry/poetry": 620,
+      "scikit-learn/scikit-learn": 1488
+    }
+  }
+}
