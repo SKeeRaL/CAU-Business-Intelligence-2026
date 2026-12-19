@@ -7,8 +7,11 @@ of an issue at decision time without leakage.
 
 GraphQL `repository.issues` returns issues only (no pull requests).
 
-Each page of results is cached to data/raw/<owner>__<repo>/page_XXXX.json and
-the cursor is saved, so the script can be stopped and restarted.
+Each repository is read by two streams at the same time, one from the oldest
+issue (page_XXXX.json) and one from the newest (page_dXXXX.json), until they
+meet in the middle; issues seen twice are kept once. Several repositories are
+collected in parallel. Every page is cached to data/raw/<owner>__<repo>/ and the
+cursors are saved, so the script can be stopped and restarted.
 
 Usage:
     python -m src.collect.github_issues --repo pydantic/pydantic
@@ -25,7 +28,9 @@ import argparse
 import json
 import os
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import requests
@@ -36,10 +41,10 @@ GRAPHQL_URL = "https://api.github.com/graphql"
 PAGE_SIZE = 50
 
 QUERY = """
-query($owner: String!, $name: String!, $cursor: String, $pageSize: Int!) {
+query($owner: String!, $name: String!, $cursor: String, $pageSize: Int!, $direction: OrderDirection!) {
   rateLimit { remaining resetAt cost }
   repository(owner: $owner, name: $name) {
-    issues(first: $pageSize, after: $cursor, orderBy: {field: CREATED_AT, direction: ASC}) {
+    issues(first: $pageSize, after: $cursor, orderBy: {field: CREATED_AT, direction: $direction}) {
       totalCount
       pageInfo { hasNextPage endCursor }
       nodes {
@@ -140,45 +145,61 @@ def collect(repo: str) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     state_file = out_dir / "_state.json"
 
-    state = json.loads(state_file.read_text()) if state_file.exists() else {"cursor": None, "page": 0, "done": False}
+    state = json.loads(state_file.read_text()) if state_file.exists() else {"page": 0, "done": False}
     if state["done"]:
         print(f"{repo}: already collected ({state['page']} pages). Delete {out_dir} to collect again.")
         return
-    if state["page"] == 0:
-        state["collected_at"] = datetime.now(timezone.utc).isoformat()
+    state.setdefault("collected_at", datetime.now(timezone.utc).isoformat())
+    if "streams" not in state:  # new collection, or one started by the old one-stream version
+        state["streams"] = {"ASC": {"cursor": state.get("cursor"), "page": state["page"], "done": False},
+                            "DESC": {"cursor": None, "page": 0, "done": False}}
+    seen = {node["number"] for page in out_dir.glob("page_*.json") for node in json.loads(page.read_text())}
+    lock = threading.Lock()
+    token = get_token()
 
-    session = requests.Session()
-    session.headers["Authorization"] = f"bearer {get_token()}"
+    def stream(direction: str) -> None:
+        mine = state["streams"][direction]
+        prefix = "d" if direction == "DESC" else ""
+        session = requests.Session()
+        session.headers["Authorization"] = f"bearer {token}"
+        while not mine["done"]:
+            try:
+                data = run_query(session, {"owner": owner, "name": name, "cursor": mine["cursor"],
+                                           "pageSize": PAGE_SIZE, "direction": direction})
+            except RepoNotFound:
+                raise SystemExit(f"Repository {repo} not found on GitHub (or the token cannot see it). "
+                                 "Check the owner/name spelling.") from None
+            if data["repository"] is None:
+                raise SystemExit(f"Repository {repo} not found on GitHub. Check the owner/name spelling.")
+            issues = data["repository"]["issues"]
+            with lock:
+                if mine["done"]:  # the other stream finished meanwhile: this page is already covered
+                    return
+                new = [node for node in issues["nodes"] if node["number"] not in seen]
+                seen.update(node["number"] for node in new)
+                mine["page"] += 1
+                (out_dir / f"page_{prefix}{mine['page']:04d}.json").write_text(json.dumps(new))
+                mine["cursor"] = issues["pageInfo"]["endCursor"]
+                # Streams met (an issue already seen) or end reached: every issue is collected.
+                if len(new) < len(issues["nodes"]) or not issues["pageInfo"]["hasNextPage"]:
+                    for s in state["streams"].values():
+                        s["done"] = True
+                state["page"] = sum(s["page"] for s in state["streams"].values())
+                state["done"] = all(s["done"] for s in state["streams"].values())
+                state_file.write_text(json.dumps(state))
+            print(f"  {repo} {direction.lower()} page {mine['page']}: {len(new)} new issues "
+                  f"({len(seen)}/{issues['totalCount']}, rate left {data['rateLimit']['remaining']})")
+            wait_for_rate_limit(data["rateLimit"])
 
-    while True:
-        try:
-            data = run_query(session, {"owner": owner, "name": name, "cursor": state["cursor"], "pageSize": PAGE_SIZE})
-        except RepoNotFound:
-            raise SystemExit(f"Repository {repo} not found on GitHub (or the token cannot see it). "
-                             "Check the owner/name spelling.") from None
-        if data["repository"] is None:
-            raise SystemExit(f"Repository {repo} not found on GitHub. Check the owner/name spelling.")
-        issues = data["repository"]["issues"]
-        state["page"] += 1
-        (out_dir / f"page_{state['page']:04d}.json").write_text(json.dumps(issues["nodes"]))
-
-        state["cursor"] = issues["pageInfo"]["endCursor"]
-        state["done"] = not issues["pageInfo"]["hasNextPage"]
-        state_file.write_text(json.dumps(state))
-        print(f"  page {state['page']}: {len(issues['nodes'])} issues "
-              f"(total in repo {issues['totalCount']}, rate left {data['rateLimit']['remaining']})")
-        if state["done"]:
-            break
-        wait_for_rate_limit(data["rateLimit"])
-
-    print(f"{repo}: done, {state['page']} pages in {out_dir}")
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(stream, state["streams"]))
+    print(f"{repo}: done, {len(seen)} issues in {state['page']} pages in {out_dir}")
 
 
 def collect_many(repos: list[str]) -> None:
-    """Collect several repositories one after the other (each one is resumable)."""
-    for i, repo in enumerate(repos, 1):
-        print(f"[{i}/{len(repos)}] {repo}")
-        collect(repo)
+    """Collect several repositories at the same time (each one is resumable)."""
+    with ThreadPoolExecutor(len(repos)) as pool:
+        list(pool.map(collect, repos))
 
 
 def main() -> None:

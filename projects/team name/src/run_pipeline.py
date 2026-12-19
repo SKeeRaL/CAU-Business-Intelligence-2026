@@ -5,7 +5,7 @@ Usage:
     python -m src.run_pipeline --all                        # every repository of config.REPOS
     python -m src.run_pipeline --repos psf/requests pallets/flask python-poetry/poetry
 
-Several repositories: steps 1 to 4 run repo by repo, then the feature tables
+Several repositories: they are collected in parallel, steps 2 to 4 run repo by repo, then the feature tables
 are combined, ONE model is trained on all of them, and the leave-one-repo-out
 test checks whether it transfers to a repository it has never seen.
 
@@ -42,10 +42,11 @@ def main() -> None:
     args = parser.parse_args()
     repos = [check_repo_name(r) for r in (REPOS if args.all else args.repos or [args.repo or DEFAULT_REPO])]
 
+    start = time.time()
+    if not args.skip_collect:
+        step(f"1. collect {', '.join(repos)} (in parallel)", github_issues.collect_many, repos)
     for i, repo in enumerate(repos, 1):
         tag = f"[{i}/{len(repos)}] {repo}" if len(repos) > 1 else repo
-        if not args.skip_collect:
-            step(f"1. collect {tag}", github_issues.collect, repo)
         step(f"2. build dataset {tag}", build_dataset.build, repo)
         step(f"3. features {tag}", build_features.build, repo)
         step(f"4. exploratory {tag}", eda.run, repo)
@@ -58,6 +59,7 @@ def main() -> None:
         step("6. cross-repo test (leave one repository out)", cross_repo.run, repos)
     if args.checks:
         step("7. sanity checks", sanity_checks.run, repos)
+    print(f"\nTotal: {time.time() - start:.0f}s")
 
 
 if __name__ == "__main__":

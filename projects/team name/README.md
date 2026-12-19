@@ -64,7 +64,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m src.run_pipeline --all --checks
 ```
 
-Collecting the 6 repositories takes about 1.5 h (pandas alone about 1 h); the collection is
+Collecting the 6 repositories takes about 8 min (repositories in parallel, each read from both
+ends at once; pandas is the longest), the whole pipeline about 11 min. The collection is
 resumable, so the same command can be run again after an interruption. Once collected, add
 `--skip-collect` to rerun the rest in a few minutes. `--repo owner/name` runs one repository
 alone, `--repos a/b c/d` any list of public repositories. All versions are pinned in
